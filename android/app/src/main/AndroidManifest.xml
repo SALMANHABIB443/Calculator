@@ -17,6 +17,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+        Large galleries used to crash when a legacy vault (photos imported
+        before previews existed) was opened: every visible tile decoded a
+        full-size photo at once. VaultImageIoStore now serializes those decodes;
+        largeHeap is extra headroom for devices holding very big photos.
+    -->
     <application
         android:label="Calculator"
         android:name="${applicationName}"
@@ -24,7 +30,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:fullBackupContent="false">
+        android:fullBackupContent="false"
+        android:largeHeap="true">
         <!--
             android:allowBackup="false" (**D-65**).
 

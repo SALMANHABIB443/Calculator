@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import '../../../../core/utils/off_ui_runner.dart';
+
 /// Encrypts and decrypts document bytes at rest (FEAT-SEC-009).
 ///
 /// The one promise this holds: bytes handed to [encrypt] never reach disk in a
@@ -53,12 +55,16 @@ Uint8List randomVaultKey() {
 /// failure, so it is generated here and never carried in from a caller. The tag
 /// is what makes a tampered or truncated blob fail closed: a wrong key or a
 /// flipped byte throws [VaultDecryptionException] instead of returning garbage.
+///
+/// The AES and the tag check run on a **background isolate** (see
+/// [runOffUi]). The pure-Dart implementation this vault uses is synchronous
+/// all the way through a call, so a file-sized blob would otherwise pin the UI
+/// isolate — the length of a large image's or track's decrypt as one frozen
+/// app. Only the plaintext and the key bytes cross the isolate boundary.
 class AesGcmVaultDocumentCipher implements VaultDocumentCipher {
-  AesGcmVaultDocumentCipher(this._keySource, {AesGcm? algorithm})
-    : _algorithm = algorithm ?? AesGcm.with256bits();
+  AesGcmVaultDocumentCipher(this._keySource);
 
   final VaultKeySource _keySource;
-  final AesGcm _algorithm;
 
   static const int nonceLength = 12;
   static const int tagLength = 16;
@@ -83,13 +89,32 @@ class AesGcmVaultDocumentCipher implements VaultDocumentCipher {
 
   Future<SecretKey> get _secretKey => _key ??= _resolveKey();
 
+  /// The 32 key bytes as a plain [Uint8List] — all that crosses to the isolate.
+  Future<Uint8List> _keyBytes() async {
+    final data = await (await _secretKey).extract();
+    return Uint8List.fromList(data.bytes);
+  }
+
   @override
   Future<Uint8List> encrypt(Uint8List plaintext) async {
-    final key = await _secretKey;
-    final nonce = _algorithm.newNonce();
-    final box = await _algorithm.encrypt(
+    final key = await _keyBytes();
+    final nonce = AesGcm.with256bits().newNonce();
+    return runOffUi(() => _encryptSync(plaintext, key, nonce));
+  }
+
+  /// Encrypts off the UI isolate.
+  ///
+  /// Static, and capturing only bytes and the nonce, because the closure is
+  /// what travels to the fresh isolate.
+  static Future<Uint8List> _encryptSync(
+    Uint8List plaintext,
+    Uint8List key,
+    List<int> nonce,
+  ) async {
+    final algorithm = AesGcm.with256bits();
+    final box = await algorithm.encrypt(
       plaintext,
-      secretKey: key,
+      secretKey: SecretKey(key),
       nonce: nonce,
     );
     final mac = box.mac.bytes;
@@ -108,14 +133,25 @@ class AesGcmVaultDocumentCipher implements VaultDocumentCipher {
         'The stored document is too short to be valid.',
       );
     }
-    final key = await _secretKey;
+    final key = await _keyBytes();
+    return runOffUi(() => _decryptSync(stored, key));
+  }
+
+  /// Decrypts off the UI isolate.
+  ///
+  /// The [SecretBoxAuthenticationError] a tampered blob raises is caught
+  /// *here*, inside the isolate, so a clean [VaultDecryptionException] is the
+  /// only thing that crosses back — its message and type both survive the
+  /// message port.
+  static Future<Uint8List> _decryptSync(Uint8List stored, Uint8List key) async {
+    final algorithm = AesGcm.with256bits();
     final nonce = stored.sublist(0, nonceLength);
     final mac = stored.sublist(nonceLength, nonceLength + tagLength);
     final cipherText = stored.sublist(nonceLength + tagLength);
     try {
-      final clear = await _algorithm.decrypt(
+      final clear = await algorithm.decrypt(
         SecretBox(cipherText, nonce: nonce, mac: Mac(mac)),
-        secretKey: key,
+        secretKey: SecretKey(key),
       );
       return Uint8List.fromList(clear);
     } on SecretBoxAuthenticationError {

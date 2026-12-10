@@ -115,6 +115,7 @@ class VaultGridTile extends StatelessWidget {
     required this.selected,
     required this.selecting,
     required this.onTap,
+    this.loading = false,
     this.onLongPress,
     super.key,
   });
@@ -125,6 +126,11 @@ class VaultGridTile extends StatelessWidget {
   final bool selecting;
   final VoidCallback onTap;
 
+  /// True while the small preview is still being read. The tile shows a quiet
+  /// neutral slot instead of a "broken image" glyph, which used to flash on
+  /// every fast scroll and read as a failed gallery.
+  final bool loading;
+
   /// Optional, and null in the gallery: entering selection is a *region* gesture
   /// now, so the tile carries none of its own (D-120). Kept on the widget for
   /// the same reason [HistoryCard] keeps its tap — the tile is still usable
@@ -134,80 +140,91 @@ class VaultGridTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.appColors;
-    return GestureDetector(
-      onTap: onTap,
-      onLongPress: onLongPress,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(AppRadius.card / 2),
-            child: AnimatedOpacity(
-              duration: const Duration(milliseconds: 150),
-              opacity: selecting && !selected ? 0.55 : 1,
-              child: bytes == null
-                  ? Container(
-                      color: colors.surface,
-                      child: Icon(
-                        Icons.broken_image_outlined,
-                        color: colors.textSecondary,
-                      ),
-                    )
-                  : Image.memory(
-                      bytes!,
-                      fit: BoxFit.cover,
-                      cacheWidth: 360,
-                      errorBuilder: (_, _, _) => Container(
+    // Repaint boundaries keep a drag-selection setState from repainting every
+    // photo in the grid; only the tiles whose selection state changed redraw.
+    return RepaintBoundary(
+      child: GestureDetector(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(AppRadius.card / 2),
+              child: AnimatedOpacity(
+                duration: const Duration(milliseconds: 150),
+                opacity: selecting && !selected ? 0.55 : 1,
+                child: bytes == null
+                    ? Container(
                         color: colors.surface,
                         child: Icon(
-                          Icons.broken_image_outlined,
-                          color: colors.textSecondary,
+                          loading
+                              ? Icons.image_outlined
+                              : Icons.broken_image_outlined,
+                          color: colors.textSecondary.withValues(
+                            alpha: loading ? 0.35 : 1,
+                          ),
+                        ),
+                      )
+                    : Image.memory(
+                        bytes!,
+                        fit: BoxFit.cover,
+                        // Previews are already ~320px wide; decoding them at
+                        // 256px is enough for a 3-column tile and stays cheap.
+                        cacheWidth: 256,
+                        filterQuality: FilterQuality.low,
+                        errorBuilder: (_, _, _) => Container(
+                          color: colors.surface,
+                          child: Icon(
+                            Icons.broken_image_outlined,
+                            color: colors.textSecondary,
+                          ),
                         ),
                       ),
+              ),
+            ),
+            if (image.isFavorite)
+              const Positioned(
+                right: 6,
+                bottom: 6,
+                child: Icon(Icons.favorite, size: 16, color: Colors.white),
+              ),
+            if (selecting)
+              Positioned(
+                top: 6,
+                right: 6,
+                child: AnimatedScale(
+                  scale: selected ? 1 : 0.85,
+                  duration: const Duration(milliseconds: 150),
+                  child: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: selected ? colors.selectionAccent : Colors.black54,
+                      border: Border.all(color: Colors.white, width: 1.5),
                     ),
-            ),
-          ),
-          if (image.isFavorite)
-            const Positioned(
-              right: 6,
-              bottom: 6,
-              child: Icon(Icons.favorite, size: 16, color: Colors.white),
-            ),
-          if (selecting)
-            Positioned(
-              top: 6,
-              right: 6,
-              child: AnimatedScale(
-                scale: selected ? 1 : 0.85,
-                duration: const Duration(milliseconds: 150),
-                child: Container(
-                  width: 24,
-                  height: 24,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: selected ? colors.selectionAccent : Colors.black54,
-                    border: Border.all(color: Colors.white, width: 1.5),
+                    child: selected
+                        ? Icon(
+                            Icons.check,
+                            size: 16,
+                            color: colors.selectionCheck,
+                          )
+                        : null,
                   ),
-                  child: selected
-                      ? Icon(
-                          Icons.check,
-                          size: 16,
-                          color: colors.selectionCheck,
-                        )
-                      : null,
                 ),
               ),
-            ),
-          if (selected)
-            Positioned.fill(
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(AppRadius.card / 2),
-                  border: Border.all(color: colors.selectionAccent, width: 2),
+            if (selected)
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(AppRadius.card / 2),
+                    border: Border.all(color: colors.selectionAccent, width: 2),
+                  ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }

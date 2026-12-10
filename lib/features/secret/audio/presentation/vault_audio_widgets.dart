@@ -117,6 +117,149 @@ class VaultAudioTypeTile extends StatelessWidget {
   }
 }
 
+/// A one-line title that runs a continuous marquee once it is wider than its
+/// box: the text exits left and re-enters from the right, forever, with a
+/// soft fade at both ends.
+///
+/// A short title sits still. A long one loops; the edge fades hide the seam.
+class ScrollingText extends StatefulWidget {
+  const ScrollingText({
+    required this.text,
+    this.style,
+    this.speed = 40,
+    this.gap = 64,
+    super.key,
+  });
+
+  final String text;
+  final TextStyle? style;
+
+  /// Pixels per second the title travels.
+  final double speed;
+
+  /// Blank space between the two copies, so the loop never runs together.
+  final double gap;
+
+  @override
+  State<ScrollingText> createState() => _ScrollingTextState();
+}
+
+class _ScrollingTextState extends State<ScrollingText>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 12),
+  )..repeat();
+
+  @override
+  void didUpdateWidget(covariant ScrollingText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) _controller.value = 0;
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final textPainter = TextPainter(
+          text: TextSpan(text: widget.text, style: widget.style),
+          maxLines: 1,
+          textDirection: TextDirection.ltr,
+        )..layout();
+        final textWidth = textPainter.width;
+        final viewWidth = constraints.maxWidth;
+        // Fits: no loop, and no edge fade either.
+        if (textWidth <= viewWidth) {
+          return Text(
+            widget.text,
+            style: widget.style,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          );
+        }
+        final unit = textWidth + widget.gap;
+        // Keep the travel speed constant however long the title is. Only touch
+        // the controller when the speed really changes — this build runs every
+        // frame while the loop is running.
+        final desired = Duration(
+          milliseconds: (unit / widget.speed * 1000).round().clamp(2000, 60000),
+        );
+        if (_controller.duration != desired) _controller.duration = desired;
+        return ClipRect(
+          child: ShaderMask(
+            // Fade both ends so the title melts off rather than being cut.
+            shaderCallback: (bounds) => LinearGradient(
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+              colors: const <Color>[
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Colors.transparent,
+              ],
+              stops: const <double>[0.0, 0.1, 0.9, 1.0],
+            ).createShader(bounds),
+            blendMode: BlendMode.dstIn,
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, child) {
+                final t = _controller.value;
+                // Slide one full unit to the left: the duplicate copy that
+                // follows makes the wrap seamless. The delegate lays the row
+                // out at its natural width and positions it here, so the row
+                // may run past the box without tripping an overflow.
+                return CustomSingleChildLayout(
+                  delegate: _MarqueeDelegate(offset: -t * unit),
+                  child: child,
+                );
+              },
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(widget.text, style: widget.style, maxLines: 1),
+                  SizedBox(width: widget.gap),
+                  Text(widget.text, style: widget.style, maxLines: 1),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Places the scrolling row at [offset] while letting it keep its natural
+/// width, so the marquee can run past the box and be clipped instead.
+class _MarqueeDelegate extends SingleChildLayoutDelegate {
+  _MarqueeDelegate({required this.offset});
+
+  final double offset;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    return BoxConstraints(
+      minWidth: 0,
+      maxWidth: double.infinity,
+      minHeight: constraints.minHeight,
+      maxHeight: constraints.maxHeight,
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) => Offset(offset, 0);
+
+  @override
+  bool shouldRelayout(covariant _MarqueeDelegate oldDelegate) =>
+      oldDelegate.offset != offset;
+}
+
 /// The Audio header: back + search + overflow, or the selection variant.
 class VaultAudioHeader extends StatelessWidget {
   const VaultAudioHeader({

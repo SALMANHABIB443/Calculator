@@ -50,6 +50,11 @@ class FilePickerAudioPicker implements VaultAudioPicker {
 
   @override
   Future<List<PickedAudio>> pickAudios() async {
+    // v13 `pickFiles` returns the picked files directly (empty on cancel) —
+    // no `FilePickerResult` wrapper, no `withData` flag. Bytes stream via
+    // `PlatformFile.readAsBytes` (SAF content URI on Android, the `File`
+    // object on web); a file whose bytes cannot be read becomes an empty
+    // pick the controller counts as a failed import.
     final files = await FilePicker.pickFiles(type: FileType.audio);
     final picked = <PickedAudio>[];
     for (final file in files) {

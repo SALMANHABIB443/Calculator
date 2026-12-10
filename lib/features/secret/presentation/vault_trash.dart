@@ -281,7 +281,7 @@ class _TrashThumbnailState extends ConsumerState<_TrashThumbnail> {
 
   Future<Uint8List?> _read() => ref
       .read(vaultImageStoreProvider)
-      .readBytes(widget.image.vaultFileName, trashed: true);
+      .readThumbnail(widget.image.vaultFileName, trashed: true);
 
   @override
   Widget build(BuildContext context) {
@@ -307,7 +307,12 @@ class _TrashThumbnailState extends ConsumerState<_TrashThumbnail> {
                 ),
               );
             }
-            return Image.memory(bytes, fit: BoxFit.cover, cacheWidth: 132);
+            return Image.memory(
+              bytes,
+              fit: BoxFit.cover,
+              cacheWidth: 132,
+              filterQuality: FilterQuality.low,
+            );
           },
         ),
       ),

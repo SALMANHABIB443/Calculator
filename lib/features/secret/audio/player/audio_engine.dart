@@ -31,8 +31,14 @@ abstract class VaultAudioEngine {
   /// Fires when the duration becomes known; `null` until then.
   Stream<Duration?> get onDurationChanged;
 
-  /// `true` while sound is coming out, `false` on pause/stop/completion.
+  /// `true` while sound is coming out, `false` on pause/stop.
+  ///
+  /// Completion is reported separately on [onCompleted] so a pause near the
+  /// end of a track can never be mistaken for the track ending.
   Stream<bool> get onPlayingChanged;
+
+  /// Fires once when the current source plays to its end.
+  Stream<void> get onCompleted;
 
   Future<Duration?> getDuration();
 }
@@ -40,25 +46,35 @@ abstract class VaultAudioEngine {
 /// The production engine over a single `AudioPlayer` (one track at a time).
 ///
 /// `ReleaseMode.stop` keeps resources intact after a stop so replaying does
-/// not re-buffer; completion arrives via `onPlayerComplete` and is mapped to
-/// `onPlayingChanged == false`, since the queue (not the plugin) decides
-/// what "ended" means.
+/// not re-buffer; completion arrives on [onCompleted], with a matching
+/// `onPlayingChanged == false` for the UI's play/pause button.
 class AudioplayersVaultAudioEngine implements VaultAudioEngine {
   AudioplayersVaultAudioEngine({AudioPlayer? player})
     : _player = player ?? AudioPlayer() {
-    _player.setReleaseMode(ReleaseMode.stop);
+    // Fire-and-forget from a constructor: the mode only matters once a
+    // source is set, and every play path awaits its own call anyway.
+    unawaited(_player.setReleaseMode(ReleaseMode.stop));
     _completeSub = _player.onPlayerComplete.listen((_) {
-      _playingController.add(false);
+      if (!_completedController.isClosed) _completedController.add(null);
+      _emitPlaying(false);
     });
     _stateSub = _player.onPlayerStateChanged.listen((state) {
-      _playingController.add(state == PlayerState.playing);
+      _emitPlaying(state == PlayerState.playing);
     });
   }
 
   final AudioPlayer _player;
   final _playingController = StreamController<bool>.broadcast();
+  final _completedController = StreamController<void>.broadcast();
   late final StreamSubscription<void> _completeSub;
   late final StreamSubscription<PlayerState> _stateSub;
+  bool _lastPlaying = false;
+
+  void _emitPlaying(bool playing) {
+    if (playing == _lastPlaying) return;
+    _lastPlaying = playing;
+    if (!_playingController.isClosed) _playingController.add(playing);
+  }
 
   @override
   Future<void> play(Uint8List bytes, {String? mimeType}) =>
@@ -81,6 +97,7 @@ class AudioplayersVaultAudioEngine implements VaultAudioEngine {
     await _completeSub.cancel();
     await _stateSub.cancel();
     await _playingController.close();
+    await _completedController.close();
     await _player.dispose();
   }
 
@@ -97,6 +114,9 @@ class AudioplayersVaultAudioEngine implements VaultAudioEngine {
   Stream<bool> get onPlayingChanged => _playingController.stream;
 
   @override
+  Stream<void> get onCompleted => _completedController.stream;
+
+  @override
   Future<Duration?> getDuration() => _player.getDuration();
 }
 
@@ -110,23 +130,34 @@ class FakeVaultAudioEngine implements VaultAudioEngine {
   final _positionController = StreamController<Duration>.broadcast();
   final _durationController = StreamController<Duration?>.broadcast();
   final _playingController = StreamController<bool>.broadcast();
+  final _completedController = StreamController<void>.broadcast();
+  bool _playing = false;
+
+  void _emitPlaying(bool playing) {
+    if (playing == _playing) return;
+    _playing = playing;
+    if (!_playingController.isClosed) _playingController.add(playing);
+  }
 
   /// Ends the current track the way `onPlayerComplete` would.
-  void complete() => _playingController.add(false);
+  void complete() {
+    if (!_completedController.isClosed) _completedController.add(null);
+    _emitPlaying(false);
+  }
 
   void emitPosition(Duration position) => _positionController.add(position);
 
   @override
   Future<void> play(Uint8List bytes, {String? mimeType}) async {
-    _playingController.add(true);
+    _emitPlaying(true);
     _durationController.add(fakeDuration);
   }
 
   @override
-  Future<void> pause() async => _playingController.add(false);
+  Future<void> pause() async => _emitPlaying(false);
 
   @override
-  Future<void> resume() async => _playingController.add(true);
+  Future<void> resume() async => _emitPlaying(true);
 
   @override
   Future<void> seek(Duration position) async {
@@ -134,13 +165,14 @@ class FakeVaultAudioEngine implements VaultAudioEngine {
   }
 
   @override
-  Future<void> stop() async => _playingController.add(false);
+  Future<void> stop() async => _emitPlaying(false);
 
   @override
   Future<void> dispose() async {
     await _positionController.close();
     await _durationController.close();
     await _playingController.close();
+    await _completedController.close();
   }
 
   @override
@@ -151,6 +183,9 @@ class FakeVaultAudioEngine implements VaultAudioEngine {
 
   @override
   Stream<bool> get onPlayingChanged => _playingController.stream;
+
+  @override
+  Stream<void> get onCompleted => _completedController.stream;
 
   @override
   Future<Duration?> getDuration() async => fakeDuration;

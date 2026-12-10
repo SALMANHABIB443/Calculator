@@ -137,6 +137,22 @@ void main() {
         throwsA(isA<VaultDecryptionException>()),
       );
     });
+
+    test('a file-sized blob round-trips through the background isolate',
+        () async {
+      // The freeze regression: AES-GCM over a whole track is one long
+      // synchronous loop, so it runs on a background isolate now. A megabyte
+      // is far past the point where a UI-isolate decrypt would jank, and it
+      // proves the bytes survive the round trip across the isolate boundary.
+      final cipher = harnessVaultCipher();
+      final plain = Uint8List.fromList(
+        List<int>.generate(1 << 20, (i) => i & 0xFF, growable: false),
+      );
+      final stored = await cipher.encrypt(plain);
+      expect(stored.length,
+          plain.length + AesGcmVaultDocumentCipher.nonceLength + AesGcmVaultDocumentCipher.tagLength);
+      expect(await cipher.decrypt(stored), plain);
+    });
   });
 
   group('the repository', () {

@@ -27,6 +27,16 @@ class VaultAudioHandler extends BaseAudioHandler
   final ProviderContainer _container;
   ProviderSubscription<VaultAudioPlaybackState>? _subscription;
 
+  /// The queue's ids as last sent, and the current item as last sent.
+  ///
+  /// Both are held so the position tick — which fires several times a second —
+  /// cannot re-send an unchanged queue across the platform channel. audio_service
+  /// builds the whole notification's action list from [PlaybackState.controls],
+  /// so a control added here shows up as a button; a queue re-sent here shows up
+  /// as pointless work.
+  List<String>? _queueIds;
+  MediaItem? _lastMediaItem;
+
   VaultAudioPlaybackController get _playback =>
       _container.read(vaultAudioPlaybackProvider.notifier);
 
@@ -36,16 +46,13 @@ class VaultAudioHandler extends BaseAudioHandler
   }
 
   void _sync(VaultAudioPlaybackState state) {
-    final items = <MediaItem>[
-      for (final audio in state.playOrder) _mediaItem(audio),
-    ];
-    queue.add(items);
+    _syncQueue(state);
 
     final current = state.current;
-    if (current == null) {
-      mediaItem.add(null);
-    } else {
-      mediaItem.add(_mediaItem(current));
+    final item = current == null ? null : _mediaItem(current, state.duration);
+    if (item != _lastMediaItem) {
+      _lastMediaItem = item;
+      mediaItem.add(item);
     }
 
     playbackState.add(
@@ -54,8 +61,23 @@ class VaultAudioHandler extends BaseAudioHandler
           MediaControl.skipToPrevious,
           if (state.playing) MediaControl.pause else MediaControl.play,
           MediaControl.skipToNext,
+          // The way out. An `androidNotificationOngoing` notification is
+          // pinned and cannot be swiped away, so without a stop control the
+          // popup has no button that dismisses it.
+          MediaControl.stop,
         ],
-        systemActions: const <MediaAction>{MediaAction.seek},
+        // Declared actions, not just controls: on Android 13 and up the system
+        // media player derives its own buttons from this set rather than from
+        // the notification's compact row, and a set holding only `seek` is why
+        // the popup used to show no pause or skip buttons at all.
+        systemActions: const <MediaAction>{
+          MediaAction.play,
+          MediaAction.pause,
+          MediaAction.seek,
+          MediaAction.skipToNext,
+          MediaAction.skipToPrevious,
+          MediaAction.stop,
+        },
         androidCompactActionIndices: const <int>[0, 1, 2],
         processingState: state.error != null
             ? AudioProcessingState.error
@@ -77,15 +99,48 @@ class VaultAudioHandler extends BaseAudioHandler
     );
   }
 
-  MediaItem _mediaItem(VaultAudio audio) {
+  /// Mirrors the queue only when it actually changed.
+  ///
+  /// [playbackState] moves with every position tick; pushing the whole queue
+  /// each time would push every track's metadata across the channel several
+  /// times a second for a list the system already holds.
+  void _syncQueue(VaultAudioPlaybackState state) {
+    final ids = <String>[for (final audio in state.playOrder) audio.id];
+    final previous = _queueIds;
+    if (previous != null && previous.length == ids.length) {
+      var same = true;
+      for (var i = 0; i < ids.length; i++) {
+        if (previous[i] != ids[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    _queueIds = ids;
+    queue.add(<MediaItem>[
+      for (final audio in state.playOrder)
+        _mediaItem(
+          audio,
+          audio.id == state.currentId ? state.duration : null,
+        ),
+    ]);
+  }
+
+  MediaItem _mediaItem(VaultAudio audio, [Duration? liveDuration]) {
+    // Prefer the live measured duration over the stored guess: the stored
+    // value is null until the first play measures it, and the system UI
+    // shows "unknown length" until this reports back.
+    final Duration? duration = (liveDuration ??
+        (audio.durationMs == null
+            ? null
+            : Duration(milliseconds: audio.durationMs!)));
     return MediaItem(
       id: audio.id,
       title: audio.fileName,
       album: 'Private audio vault',
       artist: audio.effectiveType.label,
-      duration: audio.durationMs == null
-          ? null
-          : Duration(milliseconds: audio.durationMs!),
+      duration: duration,
       extras: <String, dynamic>{'extension': audio.extensionLabel},
     );
   }
@@ -104,9 +159,17 @@ class VaultAudioHandler extends BaseAudioHandler
   @override
   Future<void> pause() => _playback.pause();
 
+  /// Stops playback and tears the media notification down.
+  ///
+  /// This is what the notification's stop button and its close (X) action
+  /// reach. Unlike a swipe on an ongoing notification — which Android
+  /// ignores while the service is in the foreground — clearing the session
+  /// drops the processing state to idle, which is audio_service's signal to
+  /// stop the service and cancel the notification. The queue is emptied too,
+  /// so nothing is left half-playing behind a popup the user already closed.
   @override
   Future<void> stop() async {
-    await _playback.stopPlayback();
+    await _playback.stopPlayback(clearSession: true);
     await super.stop();
   }
 

@@ -61,11 +61,15 @@ class _VaultAudioPlayerScreenState
   VaultAudioPlaybackController get _controller =>
       ref.read(vaultAudioPlaybackProvider.notifier);
 
-  VaultAudio? _currentLive() {
-    final playback = ref.watch(vaultAudioPlaybackProvider);
+  VaultAudio? _currentLive(VaultAudioPlaybackState playback) {
     final id = playback.currentId;
     if (id == null) return null;
-    final audios = ref.watch(vaultAudiosProvider).valueOrNull?.audios;
+    // Library edits (rename/favorite) should reflect without a full
+    // vaultAudiosProvider watch: select only the row list, not the async
+    // wrapper, so unrelated provider churn does not rebuild the player.
+    final audios = ref.watch(
+      vaultAudiosProvider.select((async) => async.valueOrNull?.audios),
+    );
     if (audios != null) {
       for (final audio in audios) {
         if (audio.id == id) return audio;
@@ -166,7 +170,7 @@ class _VaultAudioPlayerScreenState
   @override
   Widget build(BuildContext context) {
     final playback = ref.watch(vaultAudioPlaybackProvider);
-    final audio = _currentLive();
+    final audio = _currentLive(playback);
 
     return SecondaryPageScaffold(
       header: SecondaryPageHeader(
@@ -295,24 +299,10 @@ class _PlayerBody extends StatelessWidget {
         Row(
           children: <Widget>[
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Text(
-                    audio.fileName,
-                    style: context.type.screenTitleCompact,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    audioMetaLine(audio),
-                    style: context.type.rowSubtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
+              child: ScrollingText(
+                key: const Key('vault-audio-title'),
+                text: audio.fileName,
+                style: context.type.screenTitleCompact,
               ),
             ),
             AppIconButton(
@@ -327,9 +317,7 @@ class _PlayerBody extends StatelessWidget {
           ],
         ),
         const SizedBox(height: AppSpacing.md),
-        if (loading)
-          const Center(child: CircularProgressIndicator())
-        else if (error != null)
+        if (error != null)
           Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -353,7 +341,11 @@ class _PlayerBody extends StatelessWidget {
                 value: value,
                 max: max,
                 activeColor: colors.accent,
-                onChanged: (v) => onSeek(Duration(milliseconds: v.round())),
+                // No duration yet while the track decrypts, so seeking is a
+                // no-op; the play/pause button carries the loading instead.
+                onChanged: loading
+                    ? null
+                    : (v) => onSeek(Duration(milliseconds: v.round())),
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -396,16 +388,26 @@ class _PlayerBody extends StatelessWidget {
                   shape: BoxShape.circle,
                   color: colors.accent,
                 ),
-                child: IconButton(
-                  key: const Key('vault-audio-play-pause'),
-                  tooltip: playing ? 'Pause' : 'Play',
-                  icon: Icon(
-                    playing ? Icons.pause : Icons.play_arrow,
-                    size: 32,
-                    color: colors.textOnAccent,
-                  ),
-                  onPressed: onTogglePlayPause,
-                ),
+                child: loading
+                    ? Center(
+                        child: SizedBox.square(
+                          dimension: 32,
+                          child: CircularProgressIndicator(
+                            color: colors.textOnAccent,
+                            strokeWidth: 3,
+                          ),
+                        ),
+                      )
+                    : IconButton(
+                        key: const Key('vault-audio-play-pause'),
+                        tooltip: playing ? 'Pause' : 'Play',
+                        icon: Icon(
+                          playing ? Icons.pause : Icons.play_arrow,
+                          size: 32,
+                          color: colors.textOnAccent,
+                        ),
+                        onPressed: onTogglePlayPause,
+                      ),
               ),
             ),
             AppIconButton(

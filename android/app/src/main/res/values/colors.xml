@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    Adaptive-icon background colour (**D-66**).
+    Adaptive-icon background colour.
 
-    This is the only colour resource in the app. The dark field exists so the
-    adaptive icon's background layer is a flat fill, which is what lets the
+    This is the only colour resource in the app. The flat field exists so the
+    adaptive icon's background layer is a solid fill, which is what lets the
     launcher's mask cut any shape it wants into it without the artwork
     inheriting a corner radius we chose.
 
-    Value is AppColors.buttonDigit (#1E1E1E), the same ground the keypad's
-    digit keys sit on and the same colour tool/generate_assets.ps1 draws for the
-    legacy and store icons. Changing it here without changing the script would
-    make the launcher icon and the store icon visibly disagree.
+    #FFFFFF matches the white field the current Assets/Icon.png artwork sits on.
+    It used to be #1E1E1E (AppColors.buttonDigit) for the previous dark-field
+    mark, which made a pale new icon sit on a dark tile. Keep this value equal to
+    adaptive_icon_background in pubspec.yaml.
 -->
 <resources>
-    <color name="ic_launcher_background">#1E1E1E</color>
+    <color name="ic_launcher_background">#FFFFFF</color>
 </resources>

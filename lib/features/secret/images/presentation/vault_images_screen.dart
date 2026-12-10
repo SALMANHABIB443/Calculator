@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -68,6 +69,22 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
   /// Drives the grid's scroll position, including the auto-scroll a drag uses
   /// to reach photos that started off screen (D-120).
   final ScrollController _scrollController = ScrollController();
+
+  /// One future per preview, kept across rebuilds. `FutureBuilder` used to be
+  /// handed a new `readBytes()` future on every selection tap, chrome rebuild,
+  /// or scroll event, so the same photo was re-read from disk over and over.
+  final Map<String, Future<Uint8List?>> _thumbnailFutures =
+      <String, Future<Uint8List?>>{};
+
+  /// Keys already scheduled for preloading, so a scroll never queues the same
+  /// four reads twice.
+  final Set<String> _warmedThumbnails = <String>{};
+  static const int _prefetchAhead = 4;
+
+  /// Completed futures keep their preview bytes alive. Drop the ones far
+  /// outside the visible window so a long scroll through a big vault cannot
+  /// grow this map without bound.
+  static const int _thumbnailCacheLimit = 96;
 
   bool get _selecting => _selected.isNotEmpty;
 
@@ -408,6 +425,11 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
   }
 
   Widget _photoGrid(BuildContext context, List<VaultImage> list) {
+    // Warm the first four previews before the first frame is painted, and
+    // re-warm as the list scrolls. `_warmThumbnails` is idempotent, so calling
+    // it from a rebuild costs nothing once the keys are in the cache.
+    _warmThumbnails(list, 0);
+    _trimThumbnailCaches(list, 0);
     return Stack(
       children: [
         // D-120: hold the grid and drag to paint a selection across the tiles.
@@ -417,42 +439,54 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
           controller: _scrollController,
           onBegin: _beginDrag,
           onPaint: _paintDrag,
-          child: GridView.builder(
-            key: VaultImagesScreen.gridKey,
-            controller: _scrollController,
-            padding: const EdgeInsets.all(2),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              crossAxisSpacing: 2,
-              mainAxisSpacing: 2,
-            ),
-            itemCount: list.length,
-            itemBuilder: (context, index) {
-              final image = list[index];
-              final selected = _selected.contains(image.id);
-              return DragSelectItem(
-                id: image.id,
-                child: FutureBuilder<Uint8List?>(
-                  future: _vaultBytes(image),
-                  builder: (context, snapshot) {
-                    final bytes = snapshot.data;
-                    return VaultGridTile(
-                      image: image,
-                      bytes: bytes,
-                      selected: selected,
-                      selecting: _selecting,
-                      onTap: () {
-                        if (_selecting) {
-                          _toggleSelect(image);
-                        } else {
-                          _openViewer(list, index);
-                        }
-                      },
-                    );
-                  },
-                ),
-              );
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification is ScrollUpdateNotification ||
+                  notification is ScrollEndNotification) {
+                final first = _firstVisibleIndex(context, list);
+                _warmThumbnails(list, first);
+                _trimThumbnailCaches(list, first);
+              }
+              return false;
             },
+            child: GridView.builder(
+              key: VaultImagesScreen.gridKey,
+              controller: _scrollController,
+              padding: const EdgeInsets.all(2),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 2,
+                mainAxisSpacing: 2,
+              ),
+              itemCount: list.length,
+              itemBuilder: (context, index) {
+                final image = list[index];
+                final selected = _selected.contains(image.id);
+                return DragSelectItem(
+                  id: image.id,
+                  child: FutureBuilder<Uint8List?>(
+                    future: _thumbnail(image),
+                    builder: (context, snapshot) {
+                      return VaultGridTile(
+                        image: image,
+                        bytes: snapshot.data,
+                        loading:
+                            snapshot.connectionState != ConnectionState.done,
+                        selected: selected,
+                        selecting: _selecting,
+                        onTap: () {
+                          if (_selecting) {
+                            _toggleSelect(image);
+                          } else {
+                            _openViewer(list, index);
+                          }
+                        },
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
           ),
         ),
         if (_tab == _VaultTab.pictures || _albumDetail)
@@ -642,21 +676,13 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
         child: Row(
           children: [
             if (_tab == _VaultTab.trash) ...[
-              action(
-                const Icon(Icons.restore),
-                'Restore',
-                _restoreSelected,
-              ),
+              action(const Icon(Icons.restore), 'Restore', _restoreSelected),
               action(
                 const Icon(Icons.share_outlined),
                 'Share',
                 () => _shareSelected(list),
               ),
-              action(
-                const AppTrashIcon(),
-                'Delete',
-                _deletePermanentlyDialog,
-              ),
+              action(const AppTrashIcon(), 'Delete', _deletePermanentlyDialog),
             ] else ...[
               action(
                 const Icon(Icons.create_new_folder_outlined),
@@ -670,11 +696,7 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
                 'Share',
                 () => _shareSelected(list),
               ),
-              action(
-                const AppTrashIcon(),
-                'Delete',
-                _deleteDialog,
-              ),
+              action(const AppTrashIcon(), 'Delete', _deleteDialog),
             ],
             action(
               const Icon(Icons.more_vert),
@@ -687,9 +709,71 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
     );
   }
 
-  Future<Uint8List?> _vaultBytes(VaultImage image) async {
+  /// Cache key for a preview. Previews are kept in one private folder and are
+  /// shared by the Pictures and Trash grids, so the trashed flag is not part of
+  /// the key.
+  String _thumbnailKey(VaultImage image) => image.vaultFileName;
+
+  /// The grid's future, minted once per photo. A rebuild reuses the in-flight
+  /// or completed read instead of starting over from the full-size original.
+  Future<Uint8List?> _thumbnail(VaultImage image) {
+    return _thumbnailFutures.putIfAbsent(
+      _thumbnailKey(image),
+      () => ref
+          .read(vaultImageStoreProvider)
+          .readThumbnail(image.vaultFileName, trashed: image.isTrashed),
+    );
+  }
+
+  /// Schedules the next [_prefetchAhead] previews after [start].
+  ///
+  /// This is what makes a swipe feel instant: by the time tile N has painted,
+  /// N+1..N+4 are already decoded in the store's thumbnail cache. Reads are
+  /// deduplicated by key, so a drag that crosses many tiles cannot queue the
+  /// same work repeatedly.
+  void _warmThumbnails(List<VaultImage> list, int start) {
     final store = ref.read(vaultImageStoreProvider);
-    return store.readBytes(image.vaultFileName, trashed: image.isTrashed);
+    for (var i = start; i < list.length && i < start + _prefetchAhead; i++) {
+      final image = list[i];
+      final key = _thumbnailKey(image);
+      if (!_warmedThumbnails.add(key)) continue;
+      _thumbnailFutures.putIfAbsent(
+        key,
+        () =>
+            store.readThumbnail(image.vaultFileName, trashed: image.isTrashed),
+      );
+    }
+  }
+
+  /// Keeps only a bounded window around [start] in the future maps. Entries
+  /// are cheap to recreate: the store still holds the small preview in its own
+  /// bounded cache, so a rebuild only re-reads a few KB if anything.
+  void _trimThumbnailCaches(List<VaultImage> list, int start) {
+    if (_thumbnailFutures.length <= _thumbnailCacheLimit || list.isEmpty) {
+      return;
+    }
+    final from = (start - 6).clamp(0, list.length - 1);
+    final to = (start + 24).clamp(0, list.length - 1);
+    final keep = <String>{
+      for (var i = from; i <= to; i++) _thumbnailKey(list[i]),
+    };
+    for (final key in _thumbnailFutures.keys.toList()) {
+      if (!keep.contains(key)) _thumbnailFutures.remove(key);
+    }
+    _warmedThumbnails.retainWhere(keep.contains);
+  }
+
+  /// Approximate first visible row from the scroll offset. The grid uses
+  /// square 3-column tiles, so a row is one tile tall including its 2px gap.
+  int _firstVisibleIndex(BuildContext context, List<VaultImage> list) {
+    if (list.isEmpty || !_scrollController.hasClients) return 0;
+    final width = MediaQuery.sizeOf(context).width;
+    final tile = (width - 8) / 3; // 2px outer padding + two 2px gaps
+    if (tile <= 0) return 0;
+    return (_scrollController.offset / (tile + 2)).floor().clamp(
+      0,
+      list.length - 1,
+    );
   }
 
   void _openViewer(List<VaultImage> list, int index) {
@@ -713,8 +797,8 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
       // `favorites`, `recent`) and the other tabs import into Pictures only.
       final targetAlbumId =
           (_tab == _VaultTab.albums && _isConcreteAlbumId(ref, _albumId))
-              ? _albumId
-              : null;
+          ? _albumId
+          : null;
       setState(() {
         _importing = true;
         _importLabel = 'Importing ${picked.length} photos…';
@@ -751,7 +835,9 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
     final messenger = ScaffoldMessenger.of(context);
     if (kIsWeb) {
       messenger.showSnackBar(
-        const SnackBar(content: Text('Sharing is not available in this browser preview')),
+        const SnackBar(
+          content: Text('Sharing is not available in this browser preview'),
+        ),
       );
       return;
     }
@@ -832,9 +918,8 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
         .moveToTrash(Set<String>.from(_selected));
     if (!mounted) return;
     setState(_selected.clear);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Moved to Trash')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Moved to Trash')));
   }
 
   Future<void> _deletePermanentlyDialog() async {
@@ -860,9 +945,8 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
         .restoreFromTrash(Set<String>.from(_selected));
     if (!mounted) return;
     setState(_selected.clear);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Restored')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Restored')));
   }
 
   /// Opens [id]'s photos on a page of their own.
@@ -963,9 +1047,8 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
     }
     if (!mounted) return;
     setState(_selected.clear);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Added to album')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Added to album')));
   }
 
   Future<void> _showAlbumOptions(String albumId, String albumName) async {
@@ -999,9 +1082,8 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
       if (!confirmed || !mounted) return;
       await ref.read(vaultImagesProvider.notifier).deleteAlbum(albumId);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Album deleted')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Album deleted')));
     }
   }
 
@@ -1095,10 +1177,7 @@ class _VaultImagesScreenState extends ConsumerState<VaultImagesScreen>
     }
 
     return ListView(
-      padding: const EdgeInsets.only(
-        top: AppSpacing.sm,
-        bottom: AppSpacing.xl,
-      ),
+      padding: const EdgeInsets.only(top: AppSpacing.sm, bottom: AppSpacing.xl),
       children: [
         SettingsGroup(
           children: [
@@ -1315,10 +1394,7 @@ class _AlbumNameDialogState extends State<_AlbumNameDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
-        TextButton(
-          onPressed: _submit,
-          child: const Text('Create'),
-        ),
+        TextButton(onPressed: _submit, child: const Text('Create')),
       ],
     );
   }

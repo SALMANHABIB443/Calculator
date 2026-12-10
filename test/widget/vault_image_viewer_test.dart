@@ -23,6 +23,16 @@ class _FakeStore extends VaultImageStore {
 
   final Uint8List bytes;
   int reads = 0;
+  final Set<String> thumbnailReads = <String>{};
+
+  @override
+  Future<Uint8List?> readThumbnail(
+    String vaultFileName, {
+    bool trashed = false,
+  }) async {
+    thumbnailReads.add(vaultFileName);
+    return bytes;
+  }
 
   @override
   Future<Uint8List?> readBytes(
@@ -502,6 +512,29 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(store.reads, greaterThanOrEqualTo(2));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('preloads the next four previews', (tester) async {
+      final store = _FakeStore(_pixel());
+      await tester.pumpWidget(
+        _viewer(store, [
+          _image('a'),
+          _image('b'),
+          _image('c'),
+          _image('d'),
+          _image('e'),
+          _image('f'),
+        ]),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        store.thumbnailReads,
+        containsAll(<String>['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg']),
+      );
+      // The sixth photo sits beyond the four-page warm window.
+      expect(store.thumbnailReads, isNot(contains('f.jpg')));
       expect(tester.takeException(), isNull);
     });
   });

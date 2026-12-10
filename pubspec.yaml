@@ -50,6 +50,11 @@ dependencies:
   cryptography: ^2.9.0
   flutter_secure_storage: ^11.2.0
 
+  # Vault image previews: a small JPEG is generated once at import so the
+  # gallery never decodes a multi-megapixel original just to draw a 130px tile.
+  # Already present transitively via pdfx; promoted to a direct dependency.
+  image: ^4.10.1
+
   # Browser DOM interop for the web build's document download (no `dart:html`,
   # which is deprecated; already transitive via file_picker_web, promoted to a
   # direct dependency because this project's own code imports it).
@@ -89,14 +94,12 @@ flutter:
 # would otherwise show a hard square. The rounded variant is produced by
 # tool/generate_assets.ps1, which is what makes it reproducible.
 #
-# adaptive_icon_background is #1E1E1E, not the #000000 the Icon.png field is.
-# D-66 ties the adaptive background to AppColors.buttonDigit - the ground the
-# keypad's digit keys sit on - so the launcher icon and the app agree. It used to
-# say #000000 here, which was invisible until this file was ever read: the
-# generator only writes values/colors.xml when it runs, and the value it wrote
-# silently contradicted the committed colours.xml (D-66) every single time.
-# Keep this line and the <color> in android/app/src/main/res/values/colors.xml
-# equal, or the next regeneration unpicks D-66.
+# adaptive_icon_background is #FFFFFF, matching the white field the current
+# Icon.png artwork sits on. It used to be #1E1E1E (AppColors.buttonDigit), which
+# belonged to the previous dark-field mark. The generator only writes
+# values/colors.xml when it runs, so keep this line and the <color> in
+# android/app/src/main/res/values/colors.xml equal, or the next regeneration
+# unpicks it.
 #
 # There is deliberately no round-icon option here. flutter_launcher_icons 0.14.4
 # generates no ic_launcher_round.png at all (neither `round_icon` nor
@@ -110,7 +113,7 @@ flutter_launcher_icons:
   ios: false
   image_path_android: "Assets/icon_source/icon_legacy_rounded.png"
   adaptive_icon_foreground: "Assets/Icon.png"
-  adaptive_icon_background: "#1E1E1E"
+  adaptive_icon_background: "#FFFFFF"
   adaptive_icon_foreground_inset: 0
   min_sdk_android: 21
   remove_alpha_android: true

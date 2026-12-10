@@ -25,6 +25,9 @@ Future<void> _pump(
         repository: repository,
         picker: picker,
         store: store,
+        // Widgets under a fake-async clock cannot wait on the real cipher's
+        // background isolate; nothing in this file is a crypto test.
+        cipher: NoopVaultDocumentCipher(),
       ),
       child: MaterialApp(theme: AppTheme.dark, home: screen),
     ),
@@ -393,7 +396,7 @@ void main() {
       tester,
     ) async {
       _useTallView(tester);
-      final store = InMemoryVaultDocumentStore(harnessVaultCipher());
+      final store = InMemoryVaultDocumentStore(NoopVaultDocumentCipher());
       await store.importBytes(
         Uint8List.fromList(utf8.encode('the file body')),
         'a.bin',
@@ -431,7 +434,7 @@ void main() {
 
     testWidgets('a PDF renders through the injected viewer', (tester) async {
       _useTallView(tester);
-      final store = InMemoryVaultDocumentStore(harnessVaultCipher());
+      final store = InMemoryVaultDocumentStore(NoopVaultDocumentCipher());
       await store.importBytes(
         Uint8List.fromList(<int>[1, 2, 3, 4]),
         'a.bin',
@@ -456,7 +459,7 @@ void main() {
       tester,
     ) async {
       _useTallView(tester);
-      final store = InMemoryVaultDocumentStore(harnessVaultCipher());
+      final store = InMemoryVaultDocumentStore(NoopVaultDocumentCipher());
       await store.importBytes(Uint8List.fromList(<int>[9, 9, 9]), 'a.bin');
 
       await _pump(
@@ -558,7 +561,7 @@ void main() {
   group('the recycle bin', () {
     testWidgets('it lists trashed documents and restores one', (tester) async {
       _useTallView(tester);
-      final store = InMemoryVaultDocumentStore(harnessVaultCipher());
+      final store = InMemoryVaultDocumentStore(NoopVaultDocumentCipher());
       await store.importBytes(Uint8List.fromList(<int>[1, 2]), 'a.bin');
       await store.moveToTrash('a.bin');
 

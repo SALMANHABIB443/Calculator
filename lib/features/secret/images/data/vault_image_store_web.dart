@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'vault_image_store.dart';
+import 'vault_thumbnail.dart';
 
 /// In-memory implementation of [VaultImageStore] for the browser.
 ///
@@ -14,6 +15,7 @@ class VaultImageWebStore extends VaultImageStore {
 
   final Map<String, Uint8List> _images = <String, Uint8List>{};
   final Map<String, Uint8List> _trash = <String, Uint8List>{};
+  final Map<String, Uint8List> _thumbs = <String, Uint8List>{};
 
   @override
   Future<Uint8List?> readBytes(
@@ -24,8 +26,28 @@ class VaultImageWebStore extends VaultImageStore {
   }
 
   @override
+  Future<Uint8List?> readThumbnail(
+    String vaultFileName, {
+    bool trashed = false,
+  }) async =>
+      _thumbs[vaultFileName] ??
+      (trashed ? _trash[vaultFileName] : _images[vaultFileName]);
+
+  @override
+  Future<void> saveThumbnail(Uint8List fullBytes, String vaultFileName) async {
+    final thumb = buildVaultThumbnail(fullBytes);
+    if (thumb != null) _thumbs[vaultFileName] = thumb;
+  }
+
+  @override
+  Future<void> deleteThumbnail(String vaultFileName) async {
+    _thumbs.remove(vaultFileName);
+  }
+
+  @override
   Future<void> importBytes(Uint8List bytes, String vaultFileName) async {
     _images[vaultFileName] = bytes;
+    await saveThumbnail(bytes, vaultFileName);
   }
 
   @override
@@ -44,6 +66,7 @@ class VaultImageWebStore extends VaultImageStore {
   Future<void> deletePermanently(String vaultFileName) async {
     _images.remove(vaultFileName);
     _trash.remove(vaultFileName);
+    await deleteThumbnail(vaultFileName);
   }
 
   @override

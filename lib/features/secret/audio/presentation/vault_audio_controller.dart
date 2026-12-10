@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../../../core/utils/off_ui_runner.dart';
 import '../../../../core/utils/uuid.dart';
 import '../../documents/data/vault_document_downloader.dart';
 import '../data/vault_audio_picker.dart';
@@ -532,10 +533,20 @@ class VaultAudiosNotifier extends AsyncNotifier<VaultAudiosState> {
     };
   }
 
+  /// The content hash an import is filed under.
+  ///
+  /// SHA-256 over the whole file, on the same background isolate the cipher
+  /// uses: `package:cryptography`'s pure-Dart hash is synchronous too, and a
+  /// picked track can be tens of megabytes.
   static Future<String> _sha256Hex(Uint8List bytes) async {
-    final hash = await Sha256().hash(bytes);
+    // Only the digest bytes cross the isolate boundary — a `Hash` object's
+    // graph is not something to hand a message port.
+    final digest = await runOffUi(() async {
+      final hash = await Sha256().hash(bytes);
+      return hash.bytes;
+    });
     final buffer = StringBuffer();
-    for (final byte in hash.bytes) {
+    for (final byte in digest) {
       buffer.write(byte.toRadixString(16).padLeft(2, '0'));
     }
     return buffer.toString();

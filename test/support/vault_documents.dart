@@ -128,21 +128,48 @@ VaultDocument seededDocument({
   );
 }
 
+/// A cipher that still transforms bytes but never leaves the isolate.
+///
+/// `testWidgets` runs its world under a fake-async clock, while the real
+/// cipher reports back from a background isolate (see `runOffUi`) on the real
+/// event loop — which the fake clock never flushes, so any encrypt or decrypt
+/// would hang the test outright. Widget suites are about widgets, not AES, so
+/// they build their stores and overrides with this instead: a fixed XOR that
+/// round-trips and still leaves the bytes at rest ≠ the bytes at hand.
+///
+/// Unit tests do the opposite on purpose — the real cipher, real isolate,
+/// real bytes.
+class NoopVaultDocumentCipher implements VaultDocumentCipher {
+  static const int _mask = 0xA5;
+
+  @override
+  Future<Uint8List> encrypt(Uint8List plaintext) async => _xor(plaintext);
+
+  @override
+  Future<Uint8List> decrypt(Uint8List stored) async => _xor(stored);
+
+  static Uint8List _xor(Uint8List bytes) =>
+      Uint8List.fromList(bytes.map((int b) => b ^ _mask).toList(growable: false));
+}
+
 /// The overrides every documents test needs, over the doubles above.
 ///
 /// The store and the cipher are built from the *same* key, and the store passed
 /// in is the one the caller can interrogate afterwards, so an assertion about
-/// what landed on "disk" is about the bytes the controller actually wrote.
+/// what landed on "disk" is about the bytes the controller actually wrote. A
+/// caller that needs the fake-async-safe cipher passes one in; the default is
+/// the real one.
 List<Override> vaultDocumentOverrides({
   VaultDocumentRepository? repository,
   VaultDocumentPicker? picker,
   InMemoryVaultDocumentStore? store,
+  VaultDocumentCipher? cipher,
 }) {
-  final cipher = harnessVaultCipher();
+  final effectiveCipher = cipher ?? harnessVaultCipher();
   return <Override>[
-    vaultDocumentCipherProvider.overrideWithValue(cipher),
+    vaultDocumentCipherProvider.overrideWithValue(effectiveCipher),
     vaultDocumentStoreProvider.overrideWithValue(
-      store ?? InMemoryVaultDocumentStore(cipher),
+      store ?? InMemoryVaultDocumentStore(effectiveCipher),
     ),
     vaultDocumentRepositoryProvider.overrideWith(
       (ref) async => repository ?? InMemoryVaultDocumentRepository(),

@@ -99,10 +99,6 @@ class VaultAudioPlaybackState {
 /// Every public method is safe to call before anything is queued; the state
 /// simply stays empty.
 class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
-  /// Sound less than this from the end reads as "at the end" — the engine
-  /// reports completion a beat late.
-  static const Duration endTolerance = Duration(milliseconds: 1500);
-
   VaultAudioEngine? _engine;
   VaultAudioQueue _order = VaultAudioQueue(const <String>[]);
   final Map<String, VaultAudio> _byId = <String, VaultAudio>{};
@@ -110,16 +106,21 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<Duration?>? _durationSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<void>? _completedSub;
+  Duration _lastPosition = Duration.zero;
 
-  /// True while swapping tracks, so the engine's stop echo is not read as end.
-  bool _switching = false;
-
-  /// Last reported playing value; a `false` arriving near the end of a playing
-  /// track is how `onPlayerComplete` arrives.
-  bool _wasPlaying = false;
+  /// Counts in-flight track loads: a newer load invalidates an older one, so
+  /// the engine's stop/completion echo from the old track is never read as
+  /// the new track ending. Replaces the old `_switching` flag, which a stale
+  /// async gap could leave set and wedge every later event.
+  int _switching = 0;
 
   /// Bumped per load so a slow decrypt from an abandoned track cannot land.
   int _loadToken = 0;
+
+  /// Set when the user hits pause mid-load: `_load` must not flip back to
+  /// playing once the decrypt lands.
+  bool _pauseRequested = false;
 
   /// Set in `onDispose`; `Ref.mounted` does not exist on Riverpod 2.6's `Ref`.
   bool _disposed = false;
@@ -131,6 +132,7 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
       _positionSub?.cancel();
       _durationSub?.cancel();
       _playingSub?.cancel();
+      _completedSub?.cancel();
       final engine = _engine;
       _engine = null;
       if (engine != null) unawaited(engine.dispose());
@@ -147,34 +149,30 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
     _engine = engine;
     _positionSub = engine.onPositionChanged.listen((position) {
       if (!_alive) return;
+      // The plugin emits position ticks a few times a second; a rebuild per
+      // tick janks the slider on low-end phones. Coalesce sub-second noise.
+      if ((position - _lastPosition).abs() < const Duration(milliseconds: 250) &&
+          position != Duration.zero) {
+        return;
+      }
+      _lastPosition = position;
       state = state.copyWith(position: position);
     });
     _durationSub = engine.onDurationChanged.listen((duration) {
       if (!_alive || duration == null) return;
       state = state.copyWith(duration: duration);
     });
-    _playingSub = engine.onPlayingChanged.listen(_onPlayingEvent);
-    return engine;
-  }
-
-  bool get _isAtEnd {
-    final duration = state.duration;
-    if (duration == null || duration <= Duration.zero) return false;
-    return state.position >= duration - endTolerance;
-  }
-
-  void _onPlayingEvent(bool playing) {
-    if (!_alive || _switching) {
-      _wasPlaying = playing;
-      return;
-    }
-    if (!playing && _wasPlaying && _isAtEnd) {
-      _wasPlaying = false;
+    _playingSub = engine.onPlayingChanged.listen((playing) {
+      if (!_alive) return;
+      // Completion arrives on its own stream now; a plain pause (user, call,
+      // headset) is only ever a pause — never an auto-advance.
+      state = state.copyWith(playing: playing);
+    });
+    _completedSub = engine.onCompleted.listen((_) {
+      if (!_alive || _switching > 0) return;
       unawaited(_onTrackEnd());
-      return;
-    }
-    _wasPlaying = playing;
-    state = state.copyWith(playing: playing);
+    });
+    return engine;
   }
 
   /// Replaces the queue with [tracks] and starts at [index].
@@ -258,7 +256,15 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
     );
     if (!wasCurrent) return;
     if (nextId == null) {
-      await _engine?.stop();
+      ++_loadToken;
+      _pauseRequested = true;
+      try {
+        await _engine?.stop();
+      } catch (_) {
+        // Already stopped; the cleared state below is truth.
+      }
+      if (!_alive) return;
+      _lastPosition = Duration.zero;
       state = state.copyWith(
         playing: false,
         position: Duration.zero,
@@ -295,19 +301,62 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
       return;
     }
     if (state.playing) return;
-    if (_isAtEnd) await engine.seek(Duration.zero);
-    await engine.resume();
+    _pauseRequested = false;
+    try {
+      final duration = state.duration;
+      if (duration != null &&
+          duration > Duration.zero &&
+          state.position >= duration - const Duration(milliseconds: 500)) {
+        await engine.seek(Duration.zero);
+        if (!_alive) return;
+        _lastPosition = Duration.zero;
+        state = state.copyWith(position: Duration.zero);
+      }
+      await engine.resume();
+    } catch (_) {
+      if (!_alive) return;
+      state = state.copyWith(
+        playing: false,
+        error: 'Could not play "${state.current?.fileName ?? 'this track'}".',
+      );
+    }
   }
 
   Future<void> pause() async {
-    if (state.playing) await _engine?.pause();
+    _pauseRequested = true;
+    try {
+      await _engine?.pause();
+    } catch (_) {
+      // A failed pause leaves the state as-is; the next engine event
+      // corrects it. Never surface this as a playback error.
+    }
   }
 
   /// Stops the engine and parks the position at the start.
-  Future<void> stopPlayback() async {
-    await _engine?.stop();
+  ///
+  /// With [clearSession] the queue empties as well, which drops the handler to
+  /// an idle processing state — the signal audio_service uses to stop the
+  /// foreground service and cancel the notification. That is what makes the
+  /// notification's close button actually close it, since an ongoing
+  /// notification ignores swipes. Any load still in flight is invalidated so
+  /// a decrypt landing late cannot resurrect sound the user just stopped.
+  Future<void> stopPlayback({bool clearSession = false}) async {
+    ++_loadToken;
+    _pauseRequested = true;
+    try {
+      await _engine?.stop();
+    } catch (_) {
+      // Stopping an already-torn-down engine is fine; state below is truth.
+    }
     if (!_alive) return;
-    state = state.copyWith(playing: false, position: Duration.zero);
+    _lastPosition = Duration.zero;
+    if (!clearSession) {
+      state = state.copyWith(playing: false, position: Duration.zero);
+      return;
+    }
+    _order = VaultAudioQueue(const <String>[]);
+    _byId.clear();
+    state = const VaultAudioPlaybackState();
   }
 
   /// The cursor's position in [VaultAudioPlaybackState.playOrder], for the
@@ -330,7 +379,12 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
   Future<void> skipForward() async {
     final nextId = _order.next();
     if (nextId == null) {
-      await _engine?.stop();
+      try {
+        await _engine?.stop();
+      } catch (_) {
+        // Already stopped; parked state below is what the UI draws.
+      }
+      _lastPosition = state.duration ?? state.position;
       state = state.copyWith(playing: false);
       return;
     }
@@ -340,12 +394,26 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
 
   Future<void> skipBack() async {
     if (state.position > const Duration(seconds: 3)) {
-      await _engine?.seek(Duration.zero);
+      try {
+        await _engine?.seek(Duration.zero);
+      } catch (_) {
+        // A failed seek leaves the old position; the bar corrects on tick.
+      }
+      if (!_alive) return;
+      _lastPosition = Duration.zero;
+      state = state.copyWith(position: Duration.zero);
       return;
     }
     final previousId = _order.previous();
     if (previousId == null) {
-      await _engine?.seek(Duration.zero);
+      try {
+        await _engine?.seek(Duration.zero);
+      } catch (_) {
+        // Same as above: keep the old position rather than crashing.
+      }
+      if (!_alive) return;
+      _lastPosition = Duration.zero;
+      state = state.copyWith(position: Duration.zero);
       return;
     }
     state = state.copyWith(currentId: _order.current);
@@ -354,7 +422,12 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
 
   Future<void> seekTo(Duration position) async {
     state = state.copyWith(position: position);
-    await _engine?.seek(position);
+    try {
+      await _engine?.seek(position);
+    } catch (_) {
+      // Seeking past a still-loading source throws on some devices; the bar
+      // already shows the target and the next tick corrects it.
+    }
   }
 
   void toggleShuffle() {
@@ -378,10 +451,20 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
   Future<void> replayCurrent() async {
     final engine = _engine;
     if (engine == null) return;
-    await engine.seek(Duration.zero);
-    if (!_alive) return;
-    await engine.resume();
-    state = state.copyWith(position: Duration.zero, playing: true);
+    _pauseRequested = false;
+    try {
+      await engine.seek(Duration.zero);
+      if (!_alive) return;
+      await engine.resume();
+      _lastPosition = Duration.zero;
+      state = state.copyWith(position: Duration.zero, playing: true);
+    } catch (_) {
+      if (!_alive) return;
+      state = state.copyWith(
+        playing: false,
+        error: 'Could not play "${state.current?.fileName ?? 'this track'}".',
+      );
+    }
   }
 
   Future<void> _onTrackEnd() async {
@@ -391,7 +474,11 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
     }
     final nextId = _order.next();
     if (nextId == null) {
-      await _engine?.stop();
+      try {
+        await _engine?.stop();
+      } catch (_) {
+        // Already stopped; the parked state below is what matters.
+      }
       if (!_alive) return;
       state = state.copyWith(
         playing: false,
@@ -416,7 +503,8 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
       return;
     }
     final token = ++_loadToken;
-    _switching = true;
+    _switching++;
+    _pauseRequested = false;
     state = state.copyWith(
       loading: true,
       clearError: true,
@@ -432,12 +520,33 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
           .readAudio(audio);
       if (!_alive || token != _loadToken) return;
       final engine = _ensureEngine();
-      await engine.play(bytes, mimeType: audio.mimeType);
-      final measured = await engine.getDuration();
+      // Stop the previous track explicitly so its late completion event
+      // cannot bleed into the new track's playback; the `_switching` guard
+      // eats that echo while this load is in flight.
+      try {
+        await engine.stop();
+      } catch (_) {
+        // A stop that races the previous source teardown is harmless — the
+        // play below replaces the source either way.
+      }
       if (!_alive || token != _loadToken) return;
+      await engine.play(bytes, mimeType: audio.mimeType);
+      if (!_alive || token != _loadToken) return;
+      if (_pauseRequested) {
+        // Pause won the race while the decrypt was in flight: freeze paused
+        // rather than bursting a second of sound the user already stopped.
+        try {
+          await engine.pause();
+        } catch (_) {
+          // Best effort; the state below is what the UI draws.
+        }
+        if (!_alive || token != _loadToken) return;
+        _lastPosition = Duration.zero;
+        state = state.copyWith(loading: false, playing: false);
+        return;
+      }
+      _lastPosition = Duration.zero;
       state = state.copyWith(
-        duration: measured,
-        clearDuration: measured == null,
         loading: false,
         playing: true,
       );
@@ -448,7 +557,6 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
         playing: false,
         error: '"${e.fileName}" is unavailable.',
       );
-      _switching = false;
       final nextId = _order.next();
       if (nextId != null) {
         state = state.copyWith(currentId: _order.current);
@@ -463,7 +571,7 @@ class VaultAudioPlaybackController extends Notifier<VaultAudioPlaybackState> {
         error: 'Could not play "${audio.fileName}".',
       );
     } finally {
-      _switching = false;
+      _switching--;
     }
   }
 

@@ -51,6 +51,14 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
   // state — is thrown away, which read as "zoom stuck".
   final Map<String, Future<Uint8List?>> _bytesCache =
       <String, Future<Uint8List?>>{};
+  // Same idea for the low-resolution previews: one future per photo, so a
+  // chrome toggle or a page rebuild never re-reads a preview from disk.
+  final Map<String, Future<Uint8List?>> _thumbnailCache =
+      <String, Future<Uint8List?>>{};
+
+  /// How many pages ahead of the current one get their bytes warmed. Four is
+  /// enough for a flick through the viewer without decoding the whole vault.
+  static const int _prefetchAhead = 4;
   bool _zoomed = false;
   // Re-entrancy guard for the snap-to-identity inside [_onZoomChanged]:
   // assigning `controller.value` fires its listener synchronously, which
@@ -131,9 +139,7 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
     if (page != _index || !mounted || _settlingZoom) return;
     final scale = _scaleOf(controller.value);
     final zoomed = scale > 1.02;
-    if (!zoomed &&
-        !_gestureActive &&
-        controller.value != Matrix4.identity()) {
+    if (!zoomed && !_gestureActive && controller.value != Matrix4.identity()) {
       // Pinch-out rarely lands on an exact identity matrix: the scale is back
       // at ~1x but a residual translation survives. Leaving it means the next
       // double-tap takes the "reset" branch instead of zooming (read as
@@ -197,6 +203,17 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
     );
   }
 
+  /// The preview shown while the full original is being read. Previews are
+  /// shared between grids and Trash, so the key is just the vault file name.
+  Future<Uint8List?> _thumbnail(VaultImage image) {
+    return _thumbnailCache.putIfAbsent(
+      image.vaultFileName,
+      () => ref
+          .read(vaultImageStoreProvider)
+          .readThumbnail(image.vaultFileName, trashed: image.isTrashed),
+    );
+  }
+
   /// Resolves and decodes the pages either side of [index] ahead of time.
   ///
   /// The viewer drives the pager by hand (see [_onInteractionUpdate]) instead
@@ -206,19 +223,39 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
   /// decode that actually costs a frame) the incoming photo showed a spinner
   /// and then popped into place instead of sliding in with the finger.
   void _precacheAround(int index) {
+    // Cheap first: previews for the previous page and the next four. These are
+    // what the page builder draws immediately on a swipe, before the original
+    // has finished reading or decoding.
+    for (var offset = -1; offset <= _prefetchAhead; offset++) {
+      final int i = index + offset;
+      if (i < 0 || i >= widget.images.length) continue;
+      unawaited(_thumbnail(widget.images[i]).catchError((Object _) => null));
+    }
+    // Original bytes for the immediate neighbours are decoded into Flutter's
+    // image cache, so the incoming photo slides in already painted.
     for (var offset = -1; offset <= 1; offset++) {
       final int i = index + offset;
       if (i < 0 || i >= widget.images.length) continue;
       final image = widget.images[i];
       unawaited(
-        _bytes(image).then((bytes) {
-          if (bytes == null || !mounted) return;
-          precacheImage(MemoryImage(bytes), context);
-        }).catchError((Object _) {
-          // A damaged or missing neighbour must not break the current page;
-          // the per-page `errorBuilder` will surface it if the user swipes in.
-        }),
+        _bytes(image)
+            .then((bytes) {
+              if (bytes == null || !mounted) return;
+              precacheImage(MemoryImage(bytes), context);
+            })
+            .catchError((Object _) {
+              // A damaged or missing neighbour must not break the current page;
+              // the per-page `errorBuilder` will surface it if the user swipes in.
+            }),
       );
+    }
+    // Warm the bytes — not the decoded bitmaps — of the remaining pages ahead.
+    // The store's byte cache is bounded, so four extra photos cost only a few
+    // disk reads and make a fast flick land on already-loaded images.
+    for (var offset = 2; offset <= _prefetchAhead; offset++) {
+      final int i = index + offset;
+      if (i < 0 || i >= widget.images.length) continue;
+      unawaited(_bytes(widget.images[i]).catchError((Object _) => null));
     }
   }
 
@@ -287,8 +324,10 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
     final double eased = raw.abs() <= limit
         ? raw
         : (limit + (raw.abs() - limit) * _kDragResistance) * raw.sign;
-    final double next = (_swipeStartPixels + eased)
-        .clamp(0.0, _pages.position.maxScrollExtent);
+    final double next = (_swipeStartPixels + eased).clamp(
+      0.0,
+      _pages.position.maxScrollExtent,
+    );
     if (next != _pages.position.pixels) {
       _pages.position.jumpTo(next);
       _pagerMoved = true;
@@ -347,8 +386,10 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
     // drag does not crawl. The velocity floor (px/s) keeps the maths sane near
     // zero without ever making the animation disappear.
     final double speed = math.max(velocityX.abs(), 700.0);
-    final double durationMs =
-        (remaining / speed * 1000).clamp(_kSettleMinMs, _kSettleMaxMs);
+    final double durationMs = (remaining / speed * 1000).clamp(
+      _kSettleMinMs,
+      _kSettleMaxMs,
+    );
     position.animateTo(
       targetPixels,
       duration: Duration(milliseconds: durationMs.round()),
@@ -401,8 +442,7 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
     final confirmed = await AppConfirmationDialog.show(
       context,
       title: 'Move to Trash?',
-      message:
-          'This photo moves to Trash for 30 days. It stays private to this vault.',
+      message: 'This photo moves to Trash for 30 days. It stays private to this vault.',
       confirmLabel: 'Move to Trash',
     );
     if (!confirmed || !mounted) return;
@@ -411,9 +451,8 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
     if (widget.images.length <= 1) {
       Navigator.of(context).maybePop();
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Moved to Trash')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Moved to Trash')));
     }
   }
 
@@ -432,11 +471,7 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
               const SizedBox(height: AppSpacing.md),
               _detailRow(sheetContext, 'Name', image.fileName),
               _detailRow(sheetContext, 'Type', image.mimeType),
-              _detailRow(
-                sheetContext,
-                'Size',
-                formatBytes(image.fileSize),
-              ),
+              _detailRow(sheetContext, 'Size', formatBytes(image.fileSize)),
               _detailRow(
                 sheetContext,
                 'Added',
@@ -526,8 +561,7 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
                 _resetZoom(previous);
                 _resetStaleZooms(i);
                 final next = _zooms[i];
-                final zoomed =
-                    next != null && _scaleOf(next.value) > 1.02;
+                final zoomed = next != null && _scaleOf(next.value) > 1.02;
                 setState(() {
                   _index = i;
                   _zoomed = zoomed;
@@ -544,57 +578,86 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
                     if (_doubleTap != null) _doubleTapZoom(i, _doubleTap!);
                   },
                   child: FutureBuilder<Uint8List?>(
-                    future: _bytes(image),
-                    builder: (context, snapshot) {
-                      final bytes = snapshot.data;
-                      if (bytes == null) {
-                        return const Center(
-                          child: CircularProgressIndicator(),
-                        );
-                      }
-                      final zoom = _zoomFor(i);
-                      // Pan only once zoomed so a scale-1 horizontal drag
-                      // reaches the PageView (swipe) instead of being eaten
-                      // by the viewer (which would look like "swipe stuck").
-                      // Pinch stays enabled so zoom-in always starts.
-                      final zoomed = i == _index
-                          ? _zoomed
-                          : _scaleOf(zoom.value) > 1.02;
-                      return InteractiveViewer(
-                        key: ValueKey('vault-viewer-zoom-${image.id}'),
-                        transformationController: zoom,
-                        minScale: 1,
-                        maxScale: 5,
-                        panEnabled: zoomed,
-                        scaleEnabled: true,
-                        boundaryMargin: EdgeInsets.zero,
-                        clipBehavior: Clip.hardEdge,
-                        onInteractionStart: _onInteractionStart,
-                        onInteractionUpdate: _onInteractionUpdate,
-                        onInteractionEnd: (d) => _onInteractionEnd(i, d),
-                        child: Center(
-                          child: TweenAnimationBuilder<double>(
-                            // Plays once per page (the key survives rebuilds),
-                            // fading the decoded photo in so it never pops
-                            // against the black backdrop mid-swipe.
-                            key: ValueKey('vault-viewer-fade-${image.id}'),
-                            tween: Tween<double>(begin: 0, end: 1),
-                            duration: const Duration(milliseconds: 180),
-                            curve: Curves.easeOut,
-                            builder: (context, opacity, child) =>
-                                Opacity(opacity: opacity, child: child),
-                            child: Image.memory(
-                              bytes,
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, _, _) => Text(
-                                'This photo is damaged',
-                                style: context.type.rowSubtitle.copyWith(
-                                  color: Colors.white,
+                    // The low-res preview resolves first and paints the page
+                    // immediately; the original below replaces it when ready.
+                    future: _thumbnail(image),
+                    builder: (context, previewSnapshot) {
+                      return FutureBuilder<Uint8List?>(
+                        future: _bytes(image),
+                        builder: (context, snapshot) {
+                          final bytes = snapshot.data;
+                          if (bytes == null) {
+                            final preview = previewSnapshot.data;
+                            if (preview == null) {
+                              return const Center(
+                                child: CircularProgressIndicator(),
+                              );
+                            }
+                            return Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                Positioned.fill(
+                                  child: Image.memory(
+                                    preview,
+                                    fit: BoxFit.contain,
+                                    filterQuality: FilterQuality.low,
+                                  ),
+                                ),
+                                const SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                              ],
+                            );
+                          }
+                          final zoom = _zoomFor(i);
+                          // Pan only once zoomed so a scale-1 horizontal drag
+                          // reaches the PageView (swipe) instead of being eaten
+                          // by the viewer (which would look like "swipe stuck").
+                          // Pinch stays enabled so zoom-in always starts.
+                          final zoomed = i == _index
+                              ? _zoomed
+                              : _scaleOf(zoom.value) > 1.02;
+                          return InteractiveViewer(
+                            key: ValueKey('vault-viewer-zoom-${image.id}'),
+                            transformationController: zoom,
+                            minScale: 1,
+                            maxScale: 5,
+                            panEnabled: zoomed,
+                            scaleEnabled: true,
+                            boundaryMargin: EdgeInsets.zero,
+                            clipBehavior: Clip.hardEdge,
+                            onInteractionStart: _onInteractionStart,
+                            onInteractionUpdate: _onInteractionUpdate,
+                            onInteractionEnd: (d) => _onInteractionEnd(i, d),
+                            child: Center(
+                              child: TweenAnimationBuilder<double>(
+                                // Plays once per page (the key survives
+                                // rebuilds), fading the decoded photo in so it
+                                // never pops against the black backdrop.
+                                key: ValueKey('vault-viewer-fade-${image.id}'),
+                                tween: Tween<double>(begin: 0, end: 1),
+                                duration: const Duration(milliseconds: 180),
+                                curve: Curves.easeOut,
+                                builder: (context, opacity, child) =>
+                                    Opacity(opacity: opacity, child: child),
+                                child: Image.memory(
+                                  bytes,
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (_, _, _) => Text(
+                                    'This photo is damaged',
+                                    style: context.type.rowSubtitle.copyWith(
+                                      color: Colors.white,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ),
+                          );
+                        },
                       );
                     },
                   ),
@@ -629,8 +692,7 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
                             AppIconButton(
                               icon: Icons.arrow_back,
                               tooltip: 'Back',
-                              onPressed: () =>
-                                  Navigator.of(context).maybePop(),
+                              onPressed: () => Navigator.of(context).maybePop(),
                             ),
                             Row(
                               mainAxisSize: MainAxisSize.min,
@@ -650,7 +712,8 @@ class _VaultImageViewerState extends ConsumerState<VaultImageViewer>
                                         }
                                       }
                                     }
-                                    final fav = match?.isFavorite ??
+                                    final fav =
+                                        match?.isFavorite ??
                                         _current.isFavorite;
                                     return AppIconButton(
                                       icon: fav
